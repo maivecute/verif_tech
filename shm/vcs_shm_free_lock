@@ -1,0 +1,334 @@
+以下是基于 POSIX 共享内存 (/dev/shm) + C11 原子操作 (SPSC 无锁环形队列) + SystemVerilog DPI-C 的事务级（Transaction-Level）跨 Bench 交互完整代码。
+相比逐拍锁步，无锁环形队列（Lock-Free Ring Buffer） 允许 Bench A 和 Bench B 各自全速推进内部时钟，仅在发送或接收完整事务包（如 PCIe TLP、AXI Burst、网络报文）时访问共享内存，仿真吞吐量通常提升一个数量级。
+
+1. 架构与内存布局设计
+
+为了实现双向全双工通信且无需任何互斥锁（Mutex），我们在共享内存中开辟两条独立的单生产者单消费者（SPSC）无锁队列：
+• Queue A2B：Bench A 独占写指针（head），Bench B 独占读指针（tail）。
+• Queue B2A：Bench B 独占写指针（head），Bench A 独占读指针（tail）。
+• 防伪共享（False Sharing）优化：读写指针各自独占 64 字节 Cache Line 对齐，避免多核 CPU 频繁刷新缓存行。
+
+2. C/C++ 共享内存无锁环形队列实现 (shm_ring_ipc.c)
+
+c
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <signal.h>
+#include <stdatomic.h>
+
+#define RING_CAPACITY 1024       // 队列深度（必须为 2 的幂次方）
+#define RING_MASK     (RING_CAPACITY - 1)
+#define MAX_PAYLOAD_WORDS 16     // 每个事务最大负载（16 * 32bit = 512bit）
+#define MAX_SPIN_TIMEOUT 500000000ULL // 超时保护阈值，防止死锁
+
+// 1. 定义通用事务结构体（可根据业务替换为 PCIe TLP / AXI 事务）
+typedef struct {
+    uint64_t timestamp;                  // 发送端仿真时间戳
+    uint32_t txn_id;                     // 事务 ID
+    uint32_t opcode;                     // 操作码（如 0:READ, 1:WRITE, 2:CPL）
+    uint64_t addr;                       // 地址
+    uint32_t data_len;                   // 有效数据字数 (<= MAX_PAYLOAD_WORDS)
+    uint32_t data[MAX_PAYLOAD_WORDS];    // 有效载荷
+} ipc_txn_t;
+
+// 2. 单生产者单消费者无锁环形队列（Cache Line 对齐防伪共享）
+typedef struct {
+    alignas(64) atomic_uint_fast64_t head; // 生产者写指针
+    alignas(64) atomic_uint_fast64_t tail; // 消费者读指针
+    alignas(64) ipc_txn_t buffer[RING_CAPACITY];
+} spsc_ring_t;
+
+// 3. 共享内存总布局
+typedef struct {
+    atomic_int init_done;
+    pid_t pid_a;
+    pid_t pid_b;
+    spsc_ring_t q_a2b; // Bench A -> Bench B
+    spsc_ring_t q_b2a; // Bench B -> Bench A
+} ipc_shm_layout_t;
+
+static ipc_shm_layout_t *g_shm = NULL;
+static char g_shm_name[128];
+
+// 检查对方进程是否还存活
+static int is_peer_alive(int is_bench_a) {
+    pid_t peer = is_bench_a ? g_shm->pid_b : g_shm->pid_a;
+    if (peer <= 0) return 1; // 对方尚未注册 PID，继续等待
+    return (kill(peer, 0) == 0);
+}
+
+// 初始化共享内存（channel_id 用于隔离不同并行回归任务）
+void dpi_ring_init(const char *channel_id, int is_bench_a) {
+    snprintf(g_shm_name, sizeof(g_shm_name), "/vcs_ring_%s", channel_id);
+    int fd = shm_open(g_shm_name, O_CREAT | O_RDWR, 0666);
+    if (fd < 0) { perror("[IPC] shm_open failed"); exit(1); }
+
+    if (ftruncate(fd, sizeof(ipc_shm_layout_t)) != 0) {
+        perror("[IPC] ftruncate failed"); exit(1);
+    }
+
+    g_shm = (ipc_shm_layout_t *)mmap(NULL, sizeof(ipc_shm_layout_t),
+                                     PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (g_shm == MAP_FAILED) { perror("[IPC] mmap failed"); exit(1); }
+    close(fd);
+
+    if (is_bench_a) {
+        memset(g_shm, 0, sizeof(ipc_shm_layout_t));
+        atomic_init(&g_shm->q_a2b.head, 0);
+        atomic_init(&g_shm->q_a2b.tail, 0);
+        atomic_init(&g_shm->q_b2a.head, 0);
+        atomic_init(&g_shm->q_b2a.tail, 0);
+        g_shm->pid_a = getpid();
+        atomic_store_explicit(&g_shm->init_done, 1, memory_order_release);
+    } else {
+        // Bench B 等待 Bench A 完成内存清零初始化
+        while (atomic_load_explicit(&g_shm->init_done, memory_order_acquire) == 0) {
+            __builtin_ia32_pause();
+        }
+        g_shm->pid_b = getpid();
+    }
+}
+
+// 发送事务包（block=1 阻塞直到有空位；block=0 非阻塞立即返回 0 表示队列满）
+int dpi_ring_push(int is_bench_a, int block, uint64_t ts, uint32_t id,
+                  uint32_t op, uint64_t addr, uint32_t len, const uint32_t *payload) {
+    spsc_ring_t *q = is_bench_a ? &g_shm->q_a2b : &g_shm->q_b2a;
+    uint64_t head = atomic_load_explicit(&q->head, memory_order_relaxed);
+    uint64_t spin = 0;
+
+    // 检查队列是否已满
+    while ((head - atomic_load_explicit(&q->tail, memory_order_acquire)) >= RING_CAPACITY) {
+        if (!block) return 0; // 非阻塞模式直接返回失败
+        if (++spin > MAX_SPIN_TIMEOUT || !is_peer_alive(is_bench_a)) {
+            fprintf(stderr, "[IPC ERROR] Push timeout or peer crashed!\n");
+            return -1;
+        }
+        __builtin_ia32_pause();
+    }
+
+    // 写入事务数据到槽位
+    ipc_txn_t *slot = &q->buffer[head & RING_MASK];
+    slot->timestamp = ts;
+    slot->txn_id    = id;
+    slot->opcode    = op;
+    slot->addr      = addr;
+    slot->data_len  = (len > MAX_PAYLOAD_WORDS) ? MAX_PAYLOAD_WORDS : len;
+    if (slot->data_len > 0 && payload != NULL) {
+        memcpy(slot->data, payload, slot->data_len * sizeof(uint32_t));
+    }
+
+    // 发布新写指针（memory_order_release 确保数据先于指针更新对消费者可见）
+    atomic_store_explicit(&q->head, head + 1, memory_order_release);
+    return 1;
+}
+
+// 接收事务包（block=1 阻塞等待直到有数据；block=0 非阻塞轮询，无数据返回 0）
+int dpi_ring_pop(int is_bench_a, int block, uint64_t *ts, uint32_t *id,
+                 uint32_t *op, uint64_t *addr, uint32_t *len, uint32_t *payload) {
+    spsc_ring_t *q = is_bench_a ? &g_shm->q_b2a : &g_shm->q_a2b;
+    uint64_t tail = atomic_load_explicit(&q->tail, memory_order_relaxed);
+    uint64_t spin = 0;
+
+    // 检查队列是否为空
+    while (atomic_load_explicit(&q->head, memory_order_acquire) == tail) {
+        if (!block) return 0; // 非阻塞模式无包可读，立即返回
+        if (++spin > MAX_SPIN_TIMEOUT || !is_peer_alive(is_bench_a)) {
+            fprintf(stderr, "[IPC ERROR] Pop timeout or peer crashed!\n");
+            return -1;
+        }
+        __builtin_ia32_pause();
+    }
+
+    // 读取事务数据
+    ipc_txn_t *slot = &q->buffer[tail & RING_MASK];
+    *ts   = slot->timestamp;
+    *id   = slot->txn_id;
+    *op   = slot->opcode;
+    *addr = slot->addr;
+    *len  = slot->data_len;
+    if (*len > 0 && payload != NULL) {
+        memcpy(payload, slot->data, (*len) * sizeof(uint32_t));
+    }
+
+    // 更新读指针释放槽位
+    atomic_store_explicit(&q->tail, tail + 1, memory_order_release);
+    return 1;
+}
+
+// 仿真结束清理共享内存节点
+void dpi_ring_cleanup(int is_bench_a) {
+    if (g_shm) {
+        munmap(g_shm, sizeof(ipc_shm_layout_t));
+        g_shm = NULL;
+    }
+    if (is_bench_a) {
+        shm_unlink(g_shm_name);
+    }
+}
+请谨慎使用此类代码。
+
+3. SystemVerilog / UVM 侧封装与调用示例 (ipc_pkg.sv)
+
+将 DPI-C 函数封装为标准 SystemVerilog Package，方便在 UVM Driver、Monitor 或 Virtual Sequence 中直接调用：
+systemverilog
+package ipc_pkg;
+    // 导入 DPI-C 函数
+    import "DPI-C" function void dpi_ring_init(input string channel_id, input int is_bench_a);
+    import "DPI-C" function int  dpi_ring_push(
+        input  int              is_bench_a,
+        input  int              block,
+        input  longint unsigned ts,
+        input  int unsigned     id,
+        input  int unsigned     op,
+        input  longint unsigned addr,
+        input  int unsigned     len,
+        input  int unsigned     payload[16]
+    );
+    import "DPI-C" function int  dpi_ring_pop(
+        input  int              is_bench_a,
+        input  int              block,
+        output longint unsigned ts,
+        output int unsigned     id,
+        output int unsigned     op,
+        output longint unsigned addr,
+        output int unsigned     len,
+        output int unsigned     payload[16]
+    );
+    import "DPI-C" function void dpi_ring_cleanup(input int is_bench_a);
+
+    // 面向对象事务封装
+    class ipc_transaction;
+        longint unsigned timestamp;
+        int unsigned     txn_id;
+        int unsigned     opcode;
+        longint unsigned addr;
+        int unsigned     data_len;
+        int unsigned     data[16];
+    endclass
+
+    // 跨 Bench 通信句柄
+    class ipc_channel;
+        protected int is_bench_a;
+
+        function new(string ch_name, bit is_master_a);
+            this.is_bench_a = is_master_a ? 1 : 0;
+            dpi_ring_init(ch_name, this.is_bench_a);
+        endfunction
+
+        // 发送事务（默认阻塞直到队列有空位）
+        function void send_txn(ipc_transaction tr, bit block = 1);
+            int status;
+            status = dpi_ring_push(is_bench_a, block, $time, tr.txn_id,
+                                   tr.opcode, tr.addr, tr.data_len, tr.data);
+            if (status < 0) $fatal(1, "[IPC] Failed to push transaction!");
+        endfunction
+
+        // 接收事务（block=0 为非阻塞轮询，适合在时钟沿 try_get；block=1 为阻塞等待）
+        function bit recv_txn(output ipc_transaction tr, input bit block = 0);
+            int status;
+            tr = new();
+            status = dpi_ring_pop(is_bench_a, block, tr.timestamp, tr.txn_id,
+                                  tr.opcode, tr.addr, tr.data_len, tr.data);
+            if (status < 0) $fatal(1, "[IPC] Failed to pop transaction!");
+            return (status == 1);
+        endfunction
+
+        function void close();
+            dpi_ring_cleanup(is_bench_a);
+        endfunction
+    endclass
+endpackage
+请谨慎使用此类代码。
+
+在 Bench A 与 Bench B 中的典型用法：
+
+systemverilog
+// ---------------- Bench A (发起端，例如 PCIe RC) ----------------
+module tb_bench_a;
+    import ipc_pkg::*;
+    ipc_channel ch;
+    ipc_transaction tx_tr, rx_tr;
+    string job_id = "reg_run_01";
+
+    initial begin
+        void'($value$plusargs("IPC_CH=%s", job_id));
+        ch = new(job_id, 1); // 1 表示 Bench A
+
+        // 发送一笔 Write 事务给 Bench B
+        tx_tr = new();
+        tx_tr.txn_id   = 101;
+        tx_tr.opcode   = 1; // WRITE
+        tx_tr.addr     = 64'h0000_8000_1000;
+        tx_tr.data_len = 4;
+        tx_tr.data[0:3]= '{32'hDEAD_BEEF, 32'h1234_5678, 32'hAAAA_5555, 32'hCAFE_BABE};
+        ch.send_txn(tx_tr, 1);
+
+        // 阻塞等待 Bench B 返回 Completion 事务
+        void'(ch.recv_txn(rx_tr, 1));
+        $display("[Bench A @%0t] Received CPL for ID=%0d", $time, rx_tr.txn_id);
+        ch.close();
+        $finish;
+    end
+endmodule
+
+// ---------------- Bench B (接收响应端，例如 Device / Memory) ----------------
+module tb_bench_b;
+    import ipc_pkg::*;
+    ipc_channel ch;
+    ipc_transaction req_tr, cpl_tr;
+    string job_id = "reg_run_01";
+    logic clk = 0;
+    always #5 clk = ~clk;
+
+    initial begin
+        void'($value$plusargs("IPC_CH=%s", job_id));
+        ch = new(job_id, 0); // 0 表示 Bench B
+    end
+
+    // 每个时钟沿非阻塞轮询队列，不卡死自身时钟推进
+    always @(posedge clk) begin
+        if (ch != null && ch.recv_txn(req_tr, 0)) begin
+            $display("[Bench B @%0t] Got Req ID=%0d Addr=0x%h Data0=0x%h",
+                     $time, req_tr.txn_id, req_tr.addr, req_tr.data[0]);
+            
+            // 构造完成包回传给 Bench A
+            cpl_tr = new();
+            cpl_tr.txn_id   = req_tr.txn_id;
+            cpl_tr.opcode   = 2; // CPL
+            cpl_tr.data_len = 0;
+            ch.send_txn(cpl_tr, 1);
+        end
+    end
+
+    final begin
+        if (ch != null) ch.close();
+    end
+endmodule
+请谨慎使用此类代码。
+
+4. 编译与集群并行运行指令
+
+bash
+# 1. 编译两个独立的可执行文件（可配合前文的 -Mlib 共享 DUT 编译缓存）
+vcs -full64 -sverilog ipc_pkg.sv tb_bench_a.sv shm_ring_ipc.c -CFLAGS "-O3 -std=c11 -lrt" -o simv_a
+vcs -full64 -sverilog ipc_pkg.sv tb_bench_b.sv shm_ring_ipc.c -CFLAGS "-O3 -std=c11 -lrt" -o simv_b
+
+# 2. 通过 +IPC_CH 传入唯一通道名，支持多组 Bench 对同时在单机上并行回归
+CH_NAME="ipc_$$"
+./simv_a +IPC_CH=${CH_NAME} -l bench_a.log &
+./simv_b +IPC_CH=${CH_NAME} -l bench_b.log &
+wait
+请谨慎使用此类代码。
+
+5. 关键工程调优要点
+
+• 避免空转耗尽 CPU：当 Bench B 使用 recv_txn(tr, 0)（非阻塞轮询）时，每次没有收到数据时 Bench B 内部时钟会正常向前走 1 个周期；切忌在 while (!ch.recv_txn(tr, 0)) 死循环中不推进仿真时间（#1ns），否则会导致 VCS 事件调度器无法推进时间且单核 CPU 占用率飙升至 100%。
+• 异常退出的残留清理：如果仿真中途被 kill -9 强杀，final 块不会执行，/dev/shm/vcs_ring_xxx 文件会残留。建议在回归调度脚本的 trap 钩子中补充一句 rm -f /dev/shm/vcs_ring_${CH_NAME}。
+如果你想进一步将这套代码融入现有的 UVM 验证环境，我可以继续为你补充：
+• 如何将其封装成标准的 UVM TLM Port (uvm_blocking_put_port / uvm_analysis_port)，实现与现有 UVM Sequence 和 Scoreboard 无缝对接
+• 如果你的单个事务包超过 512-bit（例如 4KB PCIe Payload 或以太网巨型帧），如何将定长槽位改造为变长 Zero-Copy 内存池模式
